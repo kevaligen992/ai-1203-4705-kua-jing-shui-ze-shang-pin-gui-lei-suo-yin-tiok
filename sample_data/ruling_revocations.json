@@ -1,0 +1,9 @@
+{
+  "revocation_ticket": "REV-2026-0520",
+  "reason": "海关总署公告撤回固态电池暂定税率归类预裁定并恢复原税则",
+  "operator": "compliance_reviewer_01",
+  "revoked_ruling_ids": [
+    "RUL-2026-013"
+  ],
+  "rollback_to_generation": 1
+}

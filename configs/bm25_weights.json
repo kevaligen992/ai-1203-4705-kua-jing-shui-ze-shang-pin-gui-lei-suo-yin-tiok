@@ -1,0 +1,13 @@
+{
+  "config_version": "rank-2026.06",
+  "k1": 1.35,
+  "b": 0.72,
+  "title_boost": 2.1,
+  "chapter_boost": 1.4,
+  "fusion_method": "zscore_calibrated",
+  "bm25_weight": 0.62,
+  "semantic_weight": 0.38,
+  "ips_decay": 0.85,
+  "rrf_k": 60,
+  "top_k": 5
+}

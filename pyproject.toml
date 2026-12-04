@@ -1,0 +1,13 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "customs-hs-bulletin"
+version = "0.1.0"
+description = "Cross-border tariff HS classification index with incremental shadow publishing and revocation rollback"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+customs-hs-bulletin = "customs_hs_bulletin.cli_runner:main"

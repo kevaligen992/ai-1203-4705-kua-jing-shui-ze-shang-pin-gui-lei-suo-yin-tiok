@@ -1,0 +1,20 @@
+services:
+  customs-hs-bulletin:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: customs-hs-bulletin-api
+    ports:
+      - "18324:18324"
+    environment:
+      PYTHONPATH: /app/src
+      CUSTOMS_DB_PATH: /app/runtime/tariff_bulletin.sqlite3
+      CUSTOMS_SNAPSHOT_DIR: /app/runtime/snapshots
+      CUSTOMS_POLICY_PATH: /app/configs/tariff_policy.json
+      CUSTOMS_WEIGHTS_PATH: /app/configs/bm25_weights.json
+    volumes:
+      - customs_bulletin_runtime:/app/runtime
+    restart: unless-stopped
+
+volumes:
+  customs_bulletin_runtime:

@@ -1,0 +1,4 @@
+{"ruling_id": "RUL-DIRTY-001", "hs_code": "03021400", "chapter": "03", "goods_name": "冰鲜Ａ级三文鱼🐟（去内脏）", "spec_notes": "全角字母与Emoji混排 冰鲜大西洋鲑鱼", "mfn_rate": 7.0, "effective_from": "2026-03-01", "effective_to": "2026-09-01", "priority": 15}
+{"ruling_id": "RUL-DIRTY-001", "hs_code": "03021400", "chapter": "03", "goods_name": "冰鲜Ａ级三文鱼🐟（重复键值冲突）", "spec_notes": "同裁定编号更高优先级税率修订", "mfn_rate": 9.5, "effective_from": "2026-03-01", "effective_to": "2026-09-01", "priority": 25}
+{"ruling_id": "RUL-DIRTY-002", "hs_code": "03021400", "chapter": "03", "goods_name": "冰鲜鲑鱼区间重叠测试项", "spec_notes": "与已生效税则存在生效窗重叠", "mfn_rate": 14.0, "effective_from": "2026-05-01", "effective_to": "2026-11-30", "priority": 12}
+{"ruling_id": "RUL-DIRTY-003", "hs_code": "INVALID-HS", "chapter": "99", "goods_name": "非法税则号记录", "spec_notes": "非数字编码应进入隔离区", "mfn_rate": -2.0, "effective_from": "2026-01-01", "effective_to": "2026-12-31", "priority": 5}

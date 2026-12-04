@@ -1,0 +1,14 @@
+{
+  "policy_version": "2026.06",
+  "default_as_of_date": "2026-06-30",
+  "hs_code_lengths": [
+    6,
+    8,
+    10
+  ],
+  "duplicate_resolution": "prefer_higher_priority_then_latest_ruling",
+  "overlap_mode": "flag_and_block_promotion",
+  "max_duty_jump_pct": 5.0,
+  "require_shadow_diff_before_promote": true,
+  "strict_leading_zero": true
+}
