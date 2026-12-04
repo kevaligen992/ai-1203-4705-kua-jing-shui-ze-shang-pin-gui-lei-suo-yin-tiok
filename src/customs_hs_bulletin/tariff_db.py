@@ -56,6 +56,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         config_fingerprint TEXT NOT NULL,
         ruling_ids_json TEXT NOT NULL,
         revoked_ids_json TEXT NOT NULL,
+        revocation_version INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL,
         note TEXT NOT NULL,
         created_at TEXT NOT NULL
@@ -71,8 +72,26 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         from_generation INTEGER NOT NULL,
         rollback_target_generation INTEGER NOT NULL,
         new_generation INTEGER NOT NULL,
+        scope_merge_json TEXT,
         created_at TEXT NOT NULL
     )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_ruling_revocations_ticket
+    ON ruling_revocations(ticket_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS revoked_ruling_tombstones (
+        ruling_id TEXT PRIMARY KEY,
+        ticket_id TEXT NOT NULL,
+        revocation_id INTEGER,
+        reason TEXT NOT NULL DEFAULT '',
+        revoked_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_revoked_tombstones_ticket
+    ON revoked_ruling_tombstones(ticket_id)
     """,
     """
     CREATE TABLE IF NOT EXISTS audit_receipts (
@@ -129,6 +148,9 @@ class TariffSqliteGateway:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        # 跨“发布/撤单/归类回执”的进程内版本串行锁：
+        # 保证撤单与新版发布并发时，归类使用的世代与回执记录的撤单版本取自同一一致点。
+        self.version_lock = threading.RLock()
         self._initialize_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -139,15 +161,35 @@ class TariffSqliteGateway:
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
 
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl_type: str) -> None:
+        """对早期快照数据库做幂等列迁移（CREATE TABLE IF NOT EXISTS 不会补列）。"""
+        existing = {str(row["name"]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
+
     def _initialize_schema(self) -> None:
         with self._lock:
             conn = self._connect()
             try:
                 for ddl in SCHEMA_STATEMENTS:
-                    conn.execute(ddl)
+                    try:
+                        conn.execute(ddl)
+                    except sqlite3.DatabaseError:
+                        # 唯一工单索引在历史脏库（存在重复工单）上可能创建失败；
+                        # 进程内 version_lock + 工单查重仍保证幂等，这里不让网关整体不可用。
+                        if "idx_ruling_revocations_ticket" not in ddl:
+                            raise
+                self._ensure_column(conn, "index_generations", "revocation_version", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(conn, "ruling_revocations", "scope_merge_json", "TEXT")
                 conn.commit()
             finally:
                 conn.close()
+
+    def max_revocation_id(self) -> int:
+        """返回当前撤单工单记录的最大主键（即撤单版本号），无记录时为 0。"""
+        row = self.fetch_one("SELECT COALESCE(MAX(revocation_id), 0) AS max_id FROM ruling_revocations")
+        return int(row["max_id"]) if row else 0
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

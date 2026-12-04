@@ -156,10 +156,18 @@ class HsRevisionVaultService:
         rejected_count: int = 0,
         supersede_previous: bool = False,
     ) -> BatchCommitResult:
-        """持久化税则修订增量包并标记任何生效区间重叠。"""
+        """持久化税则修订增量包并标记任何生效区间重叠。
+
+        已进入作废墓碑的裁定即使随增量包原样重传，也只更新载荷快照并强制保持
+        ``revoked`` 状态：不参与重叠仲裁、不触发同税号取代、更不会回到候选排序。
+        """
         entry_list = list(entries)
+        tombstone_ids = self.list_revoked_tombstone_ids()
+        suppressed = tuple(sorted(item.ruling_id for item in entry_list if item.ruling_id in tombstone_ids))
+        live_entries = [item for item in entry_list if item.ruling_id not in tombstone_ids]
+
         existing_active = self.list_rulings(status="active")
-        overlaps = self.detect_overlaps(entry_list, existing_active)
+        overlaps = self.detect_overlaps(live_entries, existing_active)
         overlap_ruling_ids = {alert.incoming_ruling_id for alert in overlaps}
         now_ts = utc_now_iso()
 
@@ -181,7 +189,10 @@ class HsRevisionVaultService:
                 ),
             )
             for item in entry_list:
-                if supersede_previous and item.ruling_id in overlap_ruling_ids:
+                if item.ruling_id in tombstone_ids:
+                    # 作废裁定重传：保留最新载荷用于审计，但状态永远钉死为 revoked
+                    item_status = "revoked"
+                elif supersede_previous and item.ruling_id in overlap_ruling_ids:
                     conn.execute(
                         """
                         UPDATE tariff_rulings
@@ -226,6 +237,7 @@ class HsRevisionVaultService:
             stored_count=len(entry_list),
             overlap_alerts=overlaps,
             blocked_for_promotion=blocked,
+            suppressed_revoked_ids=suppressed,
         )
 
     def list_rulings(
@@ -278,3 +290,62 @@ class HsRevisionVaultService:
     def list_batches(self) -> list[dict]:
         """列出已持久化的全部税则修订批次。"""
         return self.gateway.fetch_all("SELECT * FROM revision_batches ORDER BY ingested_at DESC")
+
+    # ------------------------------------------------------------------
+    # 作废裁定墓碑：一旦经撤单工单作废，任何增量包重传都不得令其复活参与排序
+    # ------------------------------------------------------------------
+
+    def list_revoked_tombstone_ids(self) -> frozenset[str]:
+        """返回全部已作废裁定编号（跨批次、跨重启的持久黑名单）。"""
+        rows = self.gateway.fetch_all("SELECT ruling_id FROM revoked_ruling_tombstones")
+        return frozenset(str(row["ruling_id"]) for row in rows)
+
+    def add_revoked_tombstones(
+        self,
+        ruling_ids: Iterable[str],
+        ticket_id: str,
+        reason: str = "",
+        revocation_id: int | None = None,
+    ) -> int:
+        """写入作废墓碑（已存在的编号保持原始工单归属，不被重传覆盖）。"""
+        id_list = [str(rid) for rid in ruling_ids if str(rid).strip()]
+        if not id_list:
+            return 0
+        now_ts = utc_now_iso()
+        placeholders = ",".join("?" for _ in id_list)
+        with self.gateway.transaction() as conn:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO revoked_ruling_tombstones
+                (ruling_id, ticket_id, revocation_id, reason, revoked_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [(rid, ticket_id, revocation_id, reason, now_ts) for rid in id_list],
+            )
+            if revocation_id is not None:
+                # 补齐先于撤单记录写入的墓碑关联（仅补尚未关联的行）
+                conn.execute(
+                    f"""
+                    UPDATE revoked_ruling_tombstones
+                    SET revocation_id = ?
+                    WHERE ruling_id IN ({placeholders}) AND revocation_id IS NULL
+                    """,
+                    tuple([revocation_id, *id_list]),
+                )
+        return len(id_list)
+
+    def attach_tombstone_revocation(self, ruling_ids: Iterable[str], revocation_id: int) -> None:
+        """撤单记录落库后，把本次工单的墓碑关联到撤单主键。"""
+        id_list = [str(rid) for rid in ruling_ids if str(rid).strip()]
+        if not id_list:
+            return
+        placeholders = ",".join("?" for _ in id_list)
+        with self.gateway.transaction() as conn:
+            conn.execute(
+                f"""
+                UPDATE revoked_ruling_tombstones
+                SET revocation_id = ?
+                WHERE ruling_id IN ({placeholders}) AND revocation_id IS NULL
+                """,
+                tuple([revocation_id, *id_list]),
+            )

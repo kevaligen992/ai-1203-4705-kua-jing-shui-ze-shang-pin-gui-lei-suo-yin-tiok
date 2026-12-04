@@ -41,3 +41,20 @@ M1 tariff_entry_ingest
 
 ### 2.6 撤单回滚世代单调性
 - 每次撤单回滚后，新签发的 `generation_id` 必须严格大于回滚前当前正式世代号，并在 `ruling_revocations` 中保留工单号、操作员、撤单原因与作废裁定列表。
+
+### 2.7 撤单工单幂等与作废墓碑（TRAP-56/57）
+- `ruling_revocations.ticket_id` 建唯一索引：同一工单号的超时重试必须返回首次 `RevocationRecord`（相同 `revocation_id`、`new_generation`、`created_at`），响应带 `idempotent_replay=true`，且不得新增撤单记录或签发新世代。
+- 作废裁定写入 `revoked_ruling_tombstones` 持久墓碑（`ruling_id` 主键）。增量包即使原样重传已作废 `ruling_id`（含 `supersede_previous=true`），提交时也必须强制 `status='revoked'`、计入 `BatchCommitResult.suppressed_revoked_ids`、跳过重叠仲裁与同税号取代副作用；发布器与快照加载在任何路径下都按墓碑集合硬过滤，作废裁定永不进入候选排序，跨重启依然有效。
+
+### 2.8 范围感知缺口合并，禁止全量恢复旧版（TRAP-58）
+- 撤单后的新正式世代由 `ruling_revoke_mgr.scope_reconcile` 计算 `ScopeMergePlan`：
+  - `retained_ids`：撤单前当前正式世代中的有效裁定（含在旧版之后发布的“后续有效裁定”）全部保留，不得被回滚挤出；
+  - `gap_fill_ids`：仅从 `rollback_to_generation` 旧世代中挑选与本工单被撤裁定同 HS（或品名二元组谱系强对齐）、在对账日仍有效、且未与保留后来裁定构成近重复同 scope 换版的旧裁定恢复为 `active`；
+  - `withheld_ids` / `out_of_revocation_scope`：与后来裁定近重复的旧裁定不恢复；属于其他撤单未打开的谱系（如另一税号的后续换版链）不触碰；
+  - 同 HS 大类但品名各有侧重的“部分覆盖”关系允许新旧裁定共存，由 M5 融合排序按查询品名精确路由，后来裁定专属品名不得落到旧税率。
+- 每条裁定的动作、原因码、关联裁定与相似度写入 `ScopeDecision` 并随 `ruling_revocations.scope_merge_json` 原子留痕。
+
+### 2.9 撤单/发布/归类并发的同版依据（TRAP-59）
+- `TariffSqliteGateway.version_lock`（可重入进程锁）串行化撤单全序列、世代发布与“归类依据捕获 + 检索 + 回执落盘”。
+- 归类在锁内一次性读取当前角色世代元数据与最新撤单版本号，并以 `generation_id` 固定该世代检索；审计回执的 `active_generation` 等于检索响应 `generation_id`，`revocation_version` 与采样点一致。
+- `index_generations.revocation_version` 记录世代创建时的最新撤单版本；撤单事务在插入撤单记录后把新世代戳回写为该 `revocation_id`，`verify_receipt_version_basis` 据此核验回执与归类结果同版。

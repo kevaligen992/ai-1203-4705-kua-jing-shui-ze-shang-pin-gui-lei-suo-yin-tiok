@@ -75,6 +75,7 @@ class BatchCommitResult:
     stored_count: int
     overlap_alerts: tuple[OverlapAlert, ...]
     blocked_for_promotion: bool
+    suppressed_revoked_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,4 +85,6 @@ class BatchCommitResult:
             "overlap_count": len(self.overlap_alerts),
             "overlap_alerts": [alert.to_dict() for alert in self.overlap_alerts],
             "blocked_for_promotion": self.blocked_for_promotion,
+            "suppressed_revoked_ids": list(self.suppressed_revoked_ids),
+            "suppressed_revoked_count": len(self.suppressed_revoked_ids),
         }

@@ -50,6 +50,7 @@ class IndexGenerationMeta:
     status: str
     note: str
     created_at: str
+    revocation_version: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,6 +62,7 @@ class IndexGenerationMeta:
             "ruling_count": len(self.ruling_ids),
             "ruling_ids": list(self.ruling_ids),
             "revoked_ids": list(self.revoked_ids),
+            "revocation_version": self.revocation_version,
             "status": self.status,
             "note": self.note,
             "created_at": self.created_at,

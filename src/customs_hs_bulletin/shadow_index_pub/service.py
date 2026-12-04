@@ -77,6 +77,7 @@ class ShadowIndexPublisher:
         self._build_counter = 0
 
     def _row_to_meta(self, row: dict[str, Any]) -> IndexGenerationMeta:
+        keys = row.keys() if hasattr(row, "keys") else []
         return IndexGenerationMeta(
             generation_id=int(row["generation_id"]),
             role=str(row["role"]),
@@ -88,6 +89,7 @@ class ShadowIndexPublisher:
             status=str(row["status"]),
             note=str(row["note"]),
             created_at=str(row["created_at"]),
+            revocation_version=int(row["revocation_version"]) if "revocation_version" in keys else 0,
         )
 
     def invalidate_cache(self, reason: str = "") -> int:
@@ -110,14 +112,49 @@ class ShadowIndexPublisher:
         explicit_ruling_ids: Iterable[str] | None = None,
         revoked_ids: Iterable[str] = (),
         parent_generation: int | None = None,
+        revocation_version: int | None = None,
     ) -> ShadowIndexSnapshot:
-        """基于截止日 as_of_date 仅纳入历史已生效裁定，生成新索引世代并落库。"""
+        """基于截止日 as_of_date 仅纳入历史已生效裁定，生成新索引世代并落库。
+
+        作废墓碑中的裁定在任何发布路径下都被硬性排除；``revocation_version``
+        记录发布时刻最新撤单版本，供归类回执与检索世代做同版核验。
+        """
         if role not in {"active", "shadow"}:
             raise ValueError(f"UNSUPPORTED_INDEX_ROLE:{role}")
 
+        # 与撤单编排共享同一进程版本锁（RLock 可重入：撤单流程持锁调用本方法）
+        with self.gateway.version_lock:
+            return self._publish_generation_locked(
+                as_of_date=as_of_date,
+                config=config,
+                role=role,
+                note=note,
+                explicit_ruling_ids=explicit_ruling_ids,
+                revoked_ids=revoked_ids,
+                parent_generation=parent_generation,
+                revocation_version=revocation_version,
+            )
+
+    def _publish_generation_locked(
+        self,
+        as_of_date: str,
+        config: dict[str, Any],
+        role: str,
+        note: str,
+        explicit_ruling_ids: Iterable[str] | None,
+        revoked_ids: Iterable[str],
+        parent_generation: int | None,
+        revocation_version: int | None,
+    ) -> ShadowIndexSnapshot:
         verify_stage_dag(self.DEFAULT_STAGE_DAG)
         config_fp = compute_config_fingerprint(config)
         revoked_set = set(revoked_ids)
+        # 持久化墓碑是作废裁定的最终权威：重传增量包也不能让其回到候选集
+        tombstone_set = set(self.vault.list_revoked_tombstone_ids())
+        excluded_revoked = revoked_set | tombstone_set
+        stamped_rev_version = (
+            int(revocation_version) if revocation_version is not None else self.gateway.max_revocation_id()
+        )
 
         if explicit_ruling_ids is not None:
             pool = self.vault.list_rulings(ruling_ids=explicit_ruling_ids)
@@ -127,7 +164,7 @@ class ShadowIndexPublisher:
         eligible: list[StoredTariffRuling] = []
         excluded_future: list[str] = []
         for ruling in pool:
-            if ruling.ruling_id in revoked_set or ruling.status == "revoked":
+            if ruling.ruling_id in excluded_revoked or ruling.status == "revoked":
                 continue
             if ruling.effective_from > as_of_date:
                 # 严防未来时间特征穿越：未来生效裁定绝不参与历史 IDF 与倒排统计
@@ -149,8 +186,8 @@ class ShadowIndexPublisher:
                 """
                 INSERT INTO index_generations
                 (role, parent_generation, as_of_date, config_fingerprint, ruling_ids_json,
-                 revoked_ids_json, status, note, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'current', ?, ?)
+                 revoked_ids_json, revocation_version, status, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'current', ?, ?)
                 """,
                 (
                     role,
@@ -159,6 +196,7 @@ class ShadowIndexPublisher:
                     config_fp,
                     json.dumps(list(eligible_ids), ensure_ascii=False),
                     json.dumps(list(revoked_tuple), ensure_ascii=False),
+                    stamped_rev_version,
                     note,
                     now_ts,
                 ),
@@ -176,6 +214,7 @@ class ShadowIndexPublisher:
             status="current",
             note=note,
             created_at=now_ts,
+            revocation_version=stamped_rev_version,
         )
         # 新世代落库后主动清理陈旧缓存
         self.invalidate_cache(reason=f"publish:{role}:{gen_id}")
@@ -208,6 +247,15 @@ class ShadowIndexPublisher:
         generation_id: int | None = None,
     ) -> ShadowIndexSnapshot:
         """读取指定世代或当前角色的索引快照，配置或世代变化时自动失效重建。"""
+        with self.gateway.version_lock:
+            return self._load_snapshot_locked(config=config, role=role, generation_id=generation_id)
+
+    def _load_snapshot_locked(
+        self,
+        config: dict[str, Any],
+        role: str = "active",
+        generation_id: int | None = None,
+    ) -> ShadowIndexSnapshot:
         if generation_id is not None:
             meta = self.get_generation_meta(generation_id)
         else:
@@ -235,11 +283,14 @@ class ShadowIndexPublisher:
         for stale in stale_keys:
             self._cache.pop(stale, None)
 
+        tombstone_set = set(self.vault.list_revoked_tombstone_ids())
+        excluded_ids = set(meta.revoked_ids) | tombstone_set
         rulings = self.vault.list_rulings(ruling_ids=meta.ruling_ids)
         eligible = [
             r
             for r in rulings
-            if r.ruling_id not in set(meta.revoked_ids)
+            if r.ruling_id not in excluded_ids
+            and r.status != "revoked"
             and r.effective_from <= meta.as_of_date
             and is_effective_on(r.effective_from, r.effective_to, meta.as_of_date, r.interval_mode)
         ]

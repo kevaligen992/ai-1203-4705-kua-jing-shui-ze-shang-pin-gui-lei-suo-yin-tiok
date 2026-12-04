@@ -175,17 +175,53 @@ class CustomsBulletinPipeline:
         reason: str,
         revoked_ruling_ids: Sequence[str],
         rollback_to_generation: int,
+        merge_strategy: str = "scope_gap_fill",
     ) -> dict[str, Any]:
-        """执行作废裁定撤单并回滚至指定安全世代（新世代号严格递增）。"""
+        """执行作废裁定撤单并回滚至指定安全世代（新世代号严格递增）。
+
+        同一 ``ticket_id`` 的重复/超时重试由撤单管理器幂等返回原回执，
+        不会重复插入撤单记录或签发新世代。
+        """
         req = RevocationRequest(
             ticket_id=ticket_id,
             operator=operator,
             reason=reason,
             revoked_ruling_ids=tuple(revoked_ruling_ids),
             rollback_to_generation=int(rollback_to_generation),
+            merge_strategy=str(merge_strategy or "scope_gap_fill"),
         )
         outcome = self.revoke_mgr.revoke_and_rollback(req, config=self.weights_config)
         return outcome.to_dict()
+
+    def get_revocation_by_ticket(self, ticket_id: str) -> dict[str, Any] | None:
+        """按工单号回读首次撤单回执（供超时重试方核对原回执）。"""
+        record = self.revoke_mgr.get_revocation_by_ticket(ticket_id)
+        return record.to_dict() if record is not None else None
+
+    def list_revocations(self) -> list[dict[str, Any]]:
+        """列出全部撤单工单回执及其范围合并裁决。"""
+        return [record.to_dict() for record in self.revoke_mgr.list_revocations()]
+
+    def verify_receipt_version_basis(self, receipt_id: str) -> dict[str, Any]:
+        """核验审计回执的归类世代与撤单版本是否指向同一版本依据。"""
+        receipt = self.audit_service.get_receipt(receipt_id)
+        if receipt is None:
+            return {"receipt_id": receipt_id, "found": False, "consistent": False}
+        meta = self.publisher.get_generation_meta(receipt.active_generation)
+        generation_exists = meta is not None
+        # 正式世代行上的撤单版本戳由撤单事务原子回写；回执版本号与该戳一致即同版
+        stamp_matched = meta is not None and meta.revocation_version == receipt.revocation_version
+        return {
+            "receipt_id": receipt_id,
+            "found": True,
+            "active_generation": receipt.active_generation,
+            "receipt_revocation_version": receipt.revocation_version,
+            "generation_revocation_version": meta.revocation_version if meta else None,
+            "generation_role": meta.role if meta else None,
+            "generation_exists": generation_exists,
+            "stamp_matched": stamp_matched,
+            "consistent": generation_exists and (meta.role != "active" or stamp_matched),
+        }
 
     def classify_and_audit(
         self,
@@ -197,31 +233,61 @@ class CustomsBulletinPipeline:
         exposure_positions: dict[str, int] | None = None,
         record_audit: bool = True,
     ) -> dict[str, Any]:
-        """执行税则归类检索，可选持久化绑定世代与撤单版本的审计回执。"""
+        """执行税则归类检索，可选持久化绑定世代与撤单版本的审计回执。
+
+        世代选择、撤单版本读取、检索与回执落盘在同一进程版本锁内完成，并把检索
+        固定到捕获的世代 ID：即使撤单/新版发布并发，归类结果与回执依据也必然同版。
+        """
         merged_weights = dict(self.weights_config)
         if weights_override:
             merged_weights.update(weights_override)
-        response = self.search_engine.classify(
-            query_text=query_text,
-            config=merged_weights,
-            role=role,
-            chapter_hint=chapter_hint,
-            top_k=top_k,
-            exposure_positions=exposure_positions,
-        )
-        result: dict[str, Any] = {"classification": response.to_dict()}
-        if record_audit:
-            rev_ver = self.revoke_mgr.latest_revocation_version()
-            receipt = self.audit_service.record_classification_receipt(
-                response=response,
-                revocation_version=rev_ver,
+
+        with self.gateway.version_lock:
+            basis_meta = self.publisher.get_current_meta(role)
+            if basis_meta is None:
+                raise ValueError(f"NO_PUBLISHED_GENERATION:{role}")
+            # 与归类世代同一一致点采样撤单版本，杜绝“结果属旧世代、回执记新版本”
+            basis_rev_version = self.revoke_mgr.latest_revocation_version()
+            response = self.search_engine.classify(
+                query_text=query_text,
+                config=merged_weights,
+                role=role,
+                generation_id=basis_meta.generation_id,
+                chapter_hint=chapter_hint,
+                top_k=top_k,
+                exposure_positions=exposure_positions,
             )
+            receipt = None
+            if record_audit:
+                receipt = self.audit_service.record_classification_receipt(
+                    response=response,
+                    revocation_version=basis_rev_version,
+                )
+
+        version_basis = {
+            "role": role,
+            "generation_id": response.generation_id,
+            "pinned_generation_id": basis_meta.generation_id,
+            "revocation_version": basis_rev_version,
+            "generation_revocation_stamp": basis_meta.revocation_version,
+            "config_fingerprint": response.config_fingerprint,
+            "same_version": response.generation_id == basis_meta.generation_id,
+        }
+        result: dict[str, Any] = {
+            "classification": response.to_dict(),
+            "version_basis": version_basis,
+        }
+        if receipt is not None:
             result["audit_receipt"] = {
                 "receipt_id": receipt.receipt_id,
                 "active_generation": receipt.active_generation,
                 "revocation_version": receipt.revocation_version,
                 "config_fingerprint": receipt.config_fingerprint,
                 "snapshot_path": receipt.snapshot_path,
+                "version_basis_same": (
+                    receipt.active_generation == response.generation_id
+                    and receipt.revocation_version == basis_rev_version
+                ),
             }
         return result
 
@@ -229,6 +295,7 @@ class CustomsBulletinPipeline:
         """回读当前持久化状态：WAL 模式、世代历史、撤单记录、审计回执数。"""
         active_meta = self.publisher.get_current_meta("active")
         shadow_meta = self.publisher.get_current_meta("shadow")
+        tombstone_count = len(self.vault_service.list_revoked_tombstone_ids())
         return {
             "db_path": str(self.db_path),
             "journal_mode": self.gateway.journal_mode(),
@@ -238,6 +305,7 @@ class CustomsBulletinPipeline:
             "total_generations": len(self.publisher.list_generations()),
             "revocation_count": len(self.revoke_mgr.list_revocations()),
             "latest_revocation_version": self.revoke_mgr.latest_revocation_version(),
+            "revoked_tombstone_count": tombstone_count,
             "monotonic_generations_ok": self.revoke_mgr.verify_monotonic_generations(),
             "revision_batches": self.vault_service.list_batches(),
             "recent_receipts": [r.receipt_id for r in self.audit_service.list_receipts(limit=10)],

@@ -29,7 +29,8 @@ ROUTE_TABLE: tuple[RouteSpec, ...] = (
     RouteSpec("POST", "/api/v1/ingest", "接入税则子目增量包并执行前导零与冲突校验", "handle_ingest"),
     RouteSpec("POST", "/api/v1/shadow/publish", "按生效日期构建并发布正式或影子索引世代", "handle_publish"),
     RouteSpec("POST", "/api/v1/shadow/compare", "双版本影子归类比对与税率跳变裁决", "handle_compare"),
-    RouteSpec("POST", "/api/v1/rulings/revoke", "作废裁定撤单并执行世代单调递增回滚", "handle_revoke"),
+    RouteSpec("POST", "/api/v1/rulings/revoke", "作废裁定撤单并执行范围合并回滚与世代单调递增", "handle_revoke"),
+    RouteSpec("GET", "/api/v1/rulings/revocations", "列出全部撤单工单原回执与范围合并裁决", "handle_revocations_list"),
     RouteSpec("POST", "/api/v1/classify", "多路税则归类检索并生成绑定世代审计回执", "handle_classify"),
     RouteSpec("GET", "/api/v1/audit", "列出最近落盘的税则归类审计回执", "handle_audit_list"),
 )
@@ -125,11 +126,18 @@ class BulletinRequestDispatcher:
         return int(HTTPStatus.OK), report
 
     def handle_revoke(self, body: dict[str, Any], params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
-        ticket_id = str(body.get("ticket_id") or "").strip()
+        # ticket_id 是撤单工单幂等键；兼容超时重试方使用的 work_order_id / idempotency_key 别名
+        ticket_id = str(
+            body.get("ticket_id")
+            or body.get("work_order_id")
+            or body.get("idempotency_key")
+            or ""
+        ).strip()
         operator = str(body.get("operator") or "api_reviewer")
         reason = str(body.get("reason") or "").strip()
         ruling_ids = body.get("revoked_ruling_ids")
         rollback_gen = body.get("rollback_to_generation")
+        merge_strategy = str(body.get("merge_strategy") or "scope_gap_fill")
         if not isinstance(ruling_ids, list) or rollback_gen is None:
             raise ValueError("revoked_ruling_ids and rollback_to_generation are required")
         outcome = self.pipeline.revoke_rulings(
@@ -138,8 +146,14 @@ class BulletinRequestDispatcher:
             reason=reason,
             revoked_ruling_ids=ruling_ids,
             rollback_to_generation=int(rollback_gen),
+            merge_strategy=merge_strategy,
         )
+        # 同一工单重试返回 200 与首次原回执（负载中 idempotent_replay=true），不换版
         return int(HTTPStatus.OK), outcome
+
+    def handle_revocations_list(self, body: dict[str, Any], params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        records = self.pipeline.list_revocations()
+        return int(HTTPStatus.OK), {"count": len(records), "revocations": records}
 
     def handle_classify(self, body: dict[str, Any], params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
         query_text = str(body.get("query") or "")
